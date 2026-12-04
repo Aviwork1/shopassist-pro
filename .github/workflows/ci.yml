@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint, tests, retrieval eval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check .
+      - name: Unit + API tests (offline, fake model)
+        run: uv run pytest
+      - name: Retrieval eval - keyword-only baseline
+        run: EMBEDDINGS_ENABLED=false uv run python -m eval.rag_eval --min-hit 0.80
+      - name: Retrieval eval - hybrid with bge-small embeddings
+        run: uv run python -m eval.rag_eval --min-hit 0.90
+
+  images:
+    name: build images + compose config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: GROQ_API_KEY=x LITELLM_MASTER_KEY=x AUTH_JWT_SECRET=x docker compose config --quiet
+      - name: Build app image
+        run: docker build -t shopassist-app:ci .
+      - name: Build gateway image
+        run: docker build -t shopassist-gateway:ci gateway
+      - name: No secrets baked into the image
+        run: |
+          ! docker run --rm --entrypoint sh shopassist-app:ci -c 'ls -a /app; env' | grep -Ei 'gsk_|\.env$'
+
+  live-eval:
+    # The real thing: whole stack + Groq. Runs only on main / manual, and only if the repo has a GROQ_API_KEY secret.
+    name: evidence set against the live stack
+    needs: [test, images]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Skip without a Groq key
+        if: env.GROQ_API_KEY == ''
+        run: echo "::notice::GROQ_API_KEY secret not set - skipping the live eval" && exit 0
+      - name: Start the stack
+        if: env.GROQ_API_KEY != ''
+        run: |
+          printf 'GROQ_API_KEY=%s\nLITELLM_MASTER_KEY=sk-ci-%s\nAUTH_JWT_SECRET=%s\n' \
+            "$GROQ_API_KEY" "$(openssl rand -hex 16)" "$(openssl rand -hex 32)" > .env
+          docker compose up -d --build --wait --wait-timeout 300
+      - name: Run the evidence set (gate)
+        if: env.GROQ_API_KEY != ''
+        run: |
+          uv sync --frozen
+          uv run python -m eval.run_eval --pace 4
+      - name: Upload results
+        if: always() && env.GROQ_API_KEY != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: experiments/results.md
+      - name: Logs on failure
+        if: failure() && env.GROQ_API_KEY != ''
+        run: docker compose logs --tail 200
+      - name: Stop
+        if: always() && env.GROQ_API_KEY != ''
+        run: docker compose down -v && rm -f .env

@@ -1,0 +1,52 @@
+[project]
+name = "shopassist"
+version = "2.0.0"
+description = "ShopAssist - Northwind Store's order-support assistant (production edition)"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi==0.162.0",
+    "uvicorn[standard]==0.54.0",
+    "langchain-core>=1.1,<2",
+    "langchain-openai>=1.1.9,<2",
+    "pydantic-settings>=2.6,<3",
+    "python-dotenv>=1.0",
+    "pyjwt>=2.10,<3",
+    "redis>=5.2,<9",
+    "prometheus-client>=0.21,<1",
+    "rank-bm25==0.2.2",
+    "qdrant-client>=1.15,<1.16",              # matches the qdrant/qdrant:v1.15.x server in docker-compose.yml
+    "fastembed>=0.5,<1",
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "fakeredis[lua]>=2.26",
+    "httpx>=0.28",
+    "ruff>=0.8",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 135
+target-version = "py312"
+extend-exclude = ["course"]          # read-only course material (the MP1 reference solution), not our code
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101", "S311", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106"]
+"eval/*" = ["S105", "S106"]
+"scripts/*" = ["S105", "S106"]

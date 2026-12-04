@@ -1,0 +1,85 @@
+# ShopAssist, production-shaped, on one machine:
+#   app      FastAPI + tools + RAG             :8000   (the only port customers reach; APP_PORT changes the host side)
+#   litellm  LLM gateway, holds the Groq key   :4000   (localhost only - for the fallback drill)
+#   redis    sessions, locks, rate limits, ticket outbox
+#   qdrant   vector store for the help centre and the catalog
+#
+# Secrets come from .env (never committed, never baked into an image). Each service gets ONLY the keys it needs:
+# the app never sees GROQ_API_KEY.
+#   docker compose up --build -d     ->   curl localhost:8000/ready
+
+name: shopassist
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  app:
+    <<: *hardening
+    build: .
+    image: shopassist-app:2.0.0
+    ports: ["${APP_PORT:-8000}:8000"]
+    environment:
+      ENV: prod
+      GATEWAY_URL: http://litellm:4000          # NOT localhost: inside a container, localhost is the container itself
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?set AUTH_JWT_SECRET in .env}
+      MEMORY: ${MEMORY:-summary}
+      KEEP_TURNS: ${KEEP_TURNS:-4}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-20}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    depends_on:
+      litellm: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      qdrant: {condition: service_started}
+    read_only: true
+    tmpfs: ["/tmp"]
+    deploy:
+      resources:
+        # 2 workers peak at ~900 MiB while embedding (first start, changed docs). More workers need more memory.
+        limits: {cpus: "2", memory: 1536m}
+
+  litellm:
+    <<: *hardening
+    build: ./gateway
+    image: shopassist-gateway:1.80.0
+    ports: ["127.0.0.1:4000:4000"]
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY:?set GROQ_API_KEY in .env}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      # Optional tracing - see gateway/config.yaml
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 768m}
+
+  redis:
+    <<: *hardening
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    <<: *hardening
+    image: qdrant/qdrant:v1.15.1
+    volumes: ["qdrant-data:/qdrant/storage"]
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+
+volumes:
+  redis-data:
+  qdrant-data:

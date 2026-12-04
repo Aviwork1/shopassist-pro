@@ -1,0 +1,35 @@
+# LiteLLM gateway - the ONLY component that holds the Groq key.
+# The app asks for a MODEL GROUP ("shopassist"); the gateway picks the real model, retries, and falls back.
+# Edited this file?  ->  docker compose up -d --build litellm   (it is copied into the image at build time; restart is not enough)
+
+model_list:
+  - model_name: shopassist                      # primary: small, fast, cheap
+    litellm_params:
+      model: groq/openai/gpt-oss-20b
+      api_key: os.environ/GROQ_API_KEY
+      timeout: 30
+      rpm: 30                                   # Groq free-tier friendly; the router queues/falls back above this
+  - model_name: shopassist-backup               # fallback: bigger model, used only if the primary fails
+    litellm_params:
+      model: groq/openai/gpt-oss-120b
+      api_key: os.environ/GROQ_API_KEY
+      timeout: 45
+      rpm: 30
+
+router_settings:
+  num_retries: 1                                # one retry on the same group, then fall back
+  retry_after: 1
+  allowed_fails: 3                              # after 3 failures in a minute a deployment cools down
+  cooldown_time: 30
+  fallbacks:
+    - shopassist: ["shopassist-backup"]
+
+litellm_settings:
+  drop_params: true                             # ignore OpenAI params a provider doesn't support
+  request_timeout: 60
+  # Tracing (optional): put LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST in .env, then uncomment:
+  # success_callback: ["langfuse"]
+  # failure_callback: ["langfuse"]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY     # the app must send this as its Bearer token, or it gets a 401
